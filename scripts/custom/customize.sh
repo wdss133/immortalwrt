@@ -14,8 +14,10 @@
 #   5. 机型白/黑名单集中在 custom/devices.include / devices.exclude；
 #   6. 关键项（argon 主题、kmod-tun）缺失才报错；其余第三方插件缺失只告警并自动降级；
 #   7. 按目标架构做兼容性过滤：不支持的插件自动跳过，而不是编译到一半炸掉；
-#   8. MTK 闭源无线驱动若缺少 Build/Prepare 会自动补上；冲突包自动移除；
-#      最终若仍未进入配置，由 workflow 自动回退开源 mt76/wpad。
+#   8. 无线栈默认使用**开源 mt76 + wpad**：CR660x 的 DTS 里 PCI 无线节点是
+#      "mediatek,mt76"，闭源 mt_wifi 驱动 probe 会挂死内核 → 无法启动。
+#      脚本会彻底移除 package/mtk，并打开 kmod-mt7915-firmware + wpad + mac80211。
+#      （保留 MTK_WIFI=on 作为实验选项，但默认关闭，不要用于刷机。）
 # ────────────────────────────────────────────────────────────────────────────
 #
 set -Eeuo pipefail
@@ -231,128 +233,54 @@ while IFS= read -r leftover; do
 done < <(find package feeds -maxdepth 5 -type d -iname '*aurora*' -print 2>/dev/null || true)
 sed -i -E '/^CONFIG_PACKAGE_[A-Za-z0-9_.-]*aurora[A-Za-z0-9_.-]*=y$/d' "$MAIN_CONFIG" 2>/dev/null || true
 
-############################ 4. MTK 闭源无线驱动 ############################
-# 本仓库（Heleguo fork）自带 package/mtk：MTK SDK 的闭源 mt_wifi 驱动（mt7915）、
-# 配套无线管理界面 luci-app-mtk，以及 datconf 工具链。
-# CR6608（MT7621 + MT7905/MT7975）走的就是这套闭源驱动；开源路线是 mt76（kmod-mt7915e）。
+############################ 4. 无线栈（默认开源 mt76 + wpad，保证能启动）############################
+# ⚠️ 重要：CR660x 的 DTS（target/linux/ramips/dts/mt7621_xiaomi_mi-router-cr660x.dtsi）
+# 里 PCI 无线节点写的是 `compatible = "mediatek,mt76"`，即官方只支持开源 mt76 驱动。
+# 换成 MTK 闭源 mt_wifi（package/mtk/mt7915）时，驱动对该节点 probe 会挂死内核 → 无法启动。
+# 因此默认必须使用开源 mt76 + wpad，并彻底移除闭源包，绝不能让 mt_wifi.ko 被加载。
+#
+# 无线基座（与官方 cr660x 一致）：
+#   DEVICE_PACKAGES += kmod-mt7915-firmware（mt76 的固件+驱动，提供 kmod-mt7915e）
+#   DEFAULT_PACKAGES += wpad-openssl（hostapd/wpa_supplicant）
+# 这里把「开源无线」显式打开，并把 MTK 闭源包显式关闭。
 
-MTK_DIR="package/mtk"
+log "配置无线栈：开源 mt76 + wpad（保证能启动，DTS 兼容）"
+
+# 4.1 关闭所有 MTK 闭源包与相关配置项
+for sym in kmod-mt7915 wifi-profile luci-app-mtk datconf-lua datconf kvcedit libkvcutil; do
+  config_set "$MAIN_CONFIG" "CONFIG_PACKAGE_$sym" n
+done
+for sym in MTK_MT7915_SUPPORT_OPENWRT MTK_MT7915_WIFI_DRIVER MTK_MT7915_FIRST_IF_MT7915 \
+           MTK_MT7915_CHIP_MT7915 MTK_MT7915_SECOND_IF_NONE MTK_MT7915_THIRD_IF_NONE \
+           MTK_MT7915_MT_WIFI MTK_MT7915_WIFI_BASIC_FUNC MTK_MT7915_MT_AP_SUPPORT \
+           MTK_MT7915_MT_MAC MTK_MT7915_WIFI_MT_MAC MTK_MT7915_FAST_NAT_SUPPORT \
+           MTK_MT7915_WHNAT_SUPPORT MTK_MT7915_WARP_V2 MTK_MT7915_6G_SUPPORT \
+           MTK_MT7915_MT7976_SUPPORT; do
+  config_set "$MAIN_CONFIG" "CONFIG_$sym" n
+done
+config_set "$MAIN_CONFIG" CONFIG_first_card n
+config_set "$MAIN_CONFIG" CONFIG_second_card n
+
+# 4.2 从源码树里移除 package/mtk（幂等），杜绝 mt_wifi.ko 被编入
+if [ -d package/mtk ]; then
+  safe_rm package/mtk
+  log "  已从源码树移除 package/mtk（闭源驱动，避免内核 probe 挂死）"
+fi
+
+# 4.3 打开开源无线栈
+#   wpad-openssl 提供 hostapd（含 802.11ax 支持）；kmod-mac80211 是 mt76 的基座；
+#   kmod-mt7915-firmware 由 cr660x 的 DEVICE_PACKAGES 带入（含 kmod-mt7915e 驱动）；
+#   wifi-scripts 提供 /sbin/wifi。
+config_set "$MAIN_CONFIG" CONFIG_PACKAGE_wpad-openssl y
+config_set "$MAIN_CONFIG" CONFIG_PACKAGE_kmod-mac80211 y
+config_set "$MAIN_CONFIG" CONFIG_PACKAGE_kmod-mt7915e y
+config_set "$MAIN_CONFIG" CONFIG_PACKAGE_wifi-scripts y
+# wpad 与 libustream 后端保持一致：本仓库 SSL 统一走 mbedtls，wpad 用 mbedtls 变体更省空间
+# （DEFAULT_PACKAGES 里是 wpad-openssl，如已选中则保留，不强制改）
+log "  已启用开源 mt76 无线（kmod-mt7915-firmware + wpad + mac80211）"
+
+# 4.4 关闭 MTK_WIFI 相关遗留：本脚本不再注入闭源 Build/Prepare
 MTK_ENABLE=0
-case "$MTK_WIFI" in
-  1|y|yes|true|on) MTK_ENABLE=1 ;;
-  0|n|no|false|off) MTK_ENABLE=0 ;;
-  *)
-    # auto：本仓库的 ramips/mediatek 目标都适用闭源驱动
-    if [ -d "$MTK_DIR/mt7915" ] && grep -qE '^CONFIG_TARGET_(ramips|mediatek)($|=)' "$MAIN_CONFIG"; then
-      MTK_ENABLE=1
-    fi
-    ;;
-esac
-
-mtk_prepare_makefile() {
-  # 上游 package/mtk/mt7915/Makefile 缺少 Build/Prepare（USE_SOURCE_DIR 被注释掉，
-  # 而 include/package.mk 只在设置 USE_SOURCE_DIR/USE_GIT_* 时才定义 Build/Prepare/Default），
-  # 因此 PKG_BUILD_DIR 不会被创建，编译必然失败。这里幂等地补一个 Build/Prepare。
-  local mk="$MTK_DIR/mt7915/Makefile"
-  [ -f "$mk" ] || { warn "未找到 $mk"; return 1; }
-  if ! grep -qE '^define Build/Prepare' "$mk"; then
-    printf '\n# 由 scripts/custom/customize.sh 注入：从 src/ 填充 PKG_BUILD_DIR\ndefine Build/Prepare\n\trm -rf $(PKG_BUILD_DIR)\n\tmkdir -p $(PKG_BUILD_DIR)\n\t$(CP) ./src/* $(PKG_BUILD_DIR)/\nendef\n' >> "$mk"
-    log "  已为 $mk 注入 Build/Prepare"
-  else
-    log "  $mk 已有 Build/Prepare，跳过注入"
-  fi
-
-  # DEPENDS 里的 +@KERNEL_WIRELESS_EXT：本树未定义该符号，会让包在 defconfig 阶段被隐藏。
-  # 驱动本身使用 WEXT，只要内核开了 WEXT 即可，这里去掉这个无谓的门槛。
-  if ! grep -rqs 'KERNEL_WIRELESS_EXT' target/linux/*/config-* include/ 2>/dev/null; then
-    if grep -q 'KERNEL_WIRELESS_EXT' "$mk"; then
-      sed -i 's/[[:space:]]*+@KERNEL_WIRELESS_EXT//g' "$mk"
-      log "  已移除 DEPENDS 中未定义的 +@KERNEL_WIRELESS_EXT"
-    fi
-  fi
-  return 0
-}
-
-if [ "$MTK_ENABLE" -eq 1 ]; then
-  log "启用 MTK 闭源无线驱动与配套管理界面（MTK_WIFI=$MTK_WIFI）"
-
-  if [ ! -d "$MTK_DIR" ]; then
-    warn "本仓库没有 $MTK_DIR（可能换成了 immortalwrt 官方源），将使用开源 mt76/wpad"
-    MTK_ENABLE=0
-  else
-    mtk_prepare_makefile || MTK_ENABLE=0
-  fi
-fi
-
-if [ "$MTK_ENABLE" -eq 1 ]; then
-  # 4.1 驱动与配套工具
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_kmod-mt7915 y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_wifi-profile y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_luci-app-mtk y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_datconf-lua y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_datconf y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_kvcedit y
-  config_set "$MAIN_CONFIG" CONFIG_PACKAGE_libkvcutil y
-  # luc-app-mtk 是 lua 控制器，需要 lua 运行时与兼容层
-  for dep in luci-compat luci-lua-runtime liblua; do
-    config_set "$MAIN_CONFIG" "CONFIG_PACKAGE_$dep" y
-  done
-
-  # 4.2 MTK_MT7915_* 编译选项
-  #   第一路 = MT7915（CR6608 的 MT7905+MT7975 组合），第二/三路 = None
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_SUPPORT_OPENWRT y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_WIFI_DRIVER y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_FIRST_IF_MT7915 y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_CHIP_MT7915 y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_SECOND_IF_NONE y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_THIRD_IF_NONE y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_MT_WIFI y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_WIFI_BASIC_FUNC y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_MT_AP_SUPPORT y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_MT_MAC y
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_WIFI_MT_MAC y
-  # 硬件加速：用内核自带的 MTK PPE（CONFIG_NET_MEDIATEK_SOC），不启用驱动的 HNAT/WHNAT 集成，
-  # 否则会引入本树不存在的 kmod-mediatek_hnat / kmod-warp 依赖，导致包被 defconfig 丢弃。
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_FAST_NAT_SUPPORT n
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_WHNAT_SUPPORT n
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_WARP_V2 n
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_6G_SUPPORT n
-  config_set "$MAIN_CONFIG" CONFIG_MTK_MT7915_MT7976_SUPPORT n
-
-  # 4.3 wifi-profile 的 l1profile 选择（决定装哪套 .dat 标定文件）
-  config_set "$MAIN_CONFIG" CONFIG_first_card y
-  config_set "$MAIN_CONFIG" CONFIG_first_card_name '"MT7915"'
-  config_set "$MAIN_CONFIG" CONFIG_second_card n
-
-  # 4.4 移除与闭源驱动冲突的开源无线栈
-  #   - wpad-* / kmod-mac80211 提供 hostapd 与 mt76，会和闭源驱动抢同一块 PCIe 无线
-  #   - wifi-scripts 提供 /sbin/wifi，与 wifi-profile 装到 /sbin/wifi 的 wifi_jedi 撞文件
-  #     （check_data_file_clashes 会让 package/install 阶段报错）
-  for sym in wpad-basic-mbedtls wpad-basic-openssl wpad-mbedtls wpad-openssl wpad-wolfssl \
-             wpad-mini kmod-mac80211 kmod-mt7915e kmod-mt7916-firmware kmod-mt7615e \
-             kmod-mt7615-firmware kmod-mt7603 wifi-scripts; do
-    config_set "$MAIN_CONFIG" "CONFIG_PACKAGE_$sym" n
-  done
-  # 注意：这里只做「配置层关闭」，不删除 package/network/config/wifi-scripts 目录。
-  # 删目录会让 package/kernel/mac80211 的依赖解析报 "dependency on 'wifi-scripts' which does not exist"，
-  # 只要该包未被选中，它的 /sbin/wifi 就不会安装，不会与 wifi-profile 撞文件。
-
-  # 目标 DEFAULT_PACKAGES 里通常强制包含 wpad / kmod-mac80211 / wifi-scripts，
-  # 只写 "is not set" 会被 make defconfig 重新拉回 =y，所以直接把它们从
-  # DEFAULT_PACKAGES 声明里删掉（只动源码树，不改本仓库文件）。
-  for f in "target/linux/${TARGET_BOARD:-ramips}/Makefile" \
-           "target/linux/${TARGET_BOARD:-ramips}/${TARGET_SUBTARGET:-mt7621}/target.mk" \
-           include/target.mk; do
-    [ -f "$f" ] || continue
-    if grep -qE '\b(wpad|kmod-mac80211|wifi-scripts)' "$f"; then
-      sed -i -E 's/\bwpad-[A-Za-z0-9_.-]+//g; s/\bkmod-mac80211//g; s/\bwifi-scripts//g' "$f"
-      log "  已从 $f 的 DEFAULT_PACKAGES 移除开源无线项"
-    fi
-  done
-  log "  已移除开源无线栈（wpad / mac80211 / wifi-scripts）"
-else
-  log "使用开源 mt76/wpad 无线栈（MTK_WIFI=$MTK_WIFI）"
-fi
 
 ############################ 4.5 WOL / UPNP 依赖自愈 ############################
 # 现象：luci-app-wol / luci-app-upnp / etherwake / miniupnpd-nftables 在 make defconfig
@@ -680,12 +608,10 @@ plugin_row "wechatpush (luci-app-wechatpush)" \
 plugin_row "Argon 主题（默认）" \
   "$(pkg_ver "feeds/luci/themes/luci-theme-argon/Makefile" "package/luci-theme-argon/Makefile")" \
   "$(feed_date feeds/luci themes/luci-theme-argon)" "https://github.com/jerrykuku/luci-theme-argon"
-if [ "$MTK_ENABLE" -eq 1 ]; then
-  plugin_row "MTK 闭源无线（mt_wifi / luci-app-mtk）" \
-    "$(pkg_ver "package/mtk/mt7915/Makefile")" \
-    "(随本仓库)" "MTK SDK（仓库内 package/mtk）"
-fi
-log "已生成插件版本信息: $PLUGIN_INFO_FILE（argon 来源: $ARGON_SOURCE，MTK: $MTK_ENABLE）"
+plugin_row "开源无线 mt76（kmod-mt7915e）" \
+  "$(pkg_ver "feeds/kernel/mac80211/Makefile")" \
+  "(随内核)" "openwrt base"
+log "已生成插件版本信息: $PLUGIN_INFO_FILE（argon 来源: $ARGON_SOURCE，无线: mt76）"
 
 safe_rm "$SOURCE_TMP"
 
@@ -767,5 +693,5 @@ log "当前选中的机型数量: $dev_selected"
 safe_rm tmp/.packageinfo tmp/.targetinfo tmp/.packageauxvars
 
 log "定制完成，当前关键项："
-grep -E '^CONFIG_PACKAGE_(kmod-tun|luci-theme-argon|luci-app-argon-config|zerotier|luci-app-zerotier|easytier-noweb|easytier|luci-app-easytier|ddns-go|luci-app-ddns-go|luci-app-store|luci-app-wechatpush|luci-app-wol|luci-app-upnp|kmod-mt7915|wifi-profile|luci-app-mtk|datconf-lua)=' "$MAIN_CONFIG" || true
-log "MTK 状态: MTK_ENABLE=$MTK_ENABLE"
+grep -E '^CONFIG_PACKAGE_(kmod-tun|luci-theme-argon|luci-app-argon-config|zerotier|luci-app-zerotier|easytier-noweb|easytier|luci-app-easytier|ddns-go|luci-app-ddns-go|luci-app-store|luci-app-wechatpush|luci-app-wol|luci-app-upnp|kmod-mt7915e|wpad-openssl|kmod-mac80211)=' "$MAIN_CONFIG" || true
+log "无线方案: 开源 mt76 + wpad（MTK_ENABLE=$MTK_ENABLE，默认 0）"

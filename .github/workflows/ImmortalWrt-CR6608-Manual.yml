@@ -1,36 +1,35 @@
-name: ImmortalWrt-CR6608-Daily
+name: ImmortalWrt-CR6608-Manual
 
 # ============================================================================
-#  小米 CR6608（MT7621 / ramips-mt7621）固件每日自动编译
+#  小米 CR6608（MT7621 / ramips-mt7621）固件**手动**编译
 #
-#  每天北京时间 21:00（UTC 13:00）自动执行：
+#  只在 Actions 页手动 Run workflow 时执行：
 #    1) 同步上游主线 Heleguo/immortalwrt@openwrt-24.10 -> 本仓库 openwrt-24.10
-#       （Heleguo fork = immortalwrt + MTK 闭源无线驱动 + MTK PPE 补丁，必须用它，
-#         换回 immortalwrt 官方源会丢掉 package/mtk 与 ramips 硬加速补丁）
+#       （Heleguo fork 含 ramips 的 MTK PPE 硬加速补丁，比官方源更适合 MT7621）
 #    2) 克隆本仓库源码树，按 .config + custom/ 应用全部定制
 #    3) 编译 ramips/mt7621 的 xiaomi_mi-router-cr6608
 #    4) 发布：滚动 latest + 每次编译一个「时间戳 tag」的新 Release，并写入插件版本表
 #    5) 按真实配置重写 README 并回推
 #
+#  ⚠️ 已按用户要求**移除全部 schedule / push 定时与自动触发**，只保留手动编译。
+#     每天自动编译会消耗大量 GitHub 免费额度并触发限流，故不再使用。
+#
+#  无线方案：默认使用**开源 mt76 + wpad**（CR660x DTS 兼容）。
+#    早期版本曾尝试 MTK 闭源 mt_wifi 驱动，但会导致内核 probe 挂死、无法启动，已彻底移除。
+#
 #  设计约束（为了「上游怎么变都能一直用」）：
 #    - 本仓库文件全部是**新增文件**，不改动上游既有文件；
 #      因此 git merge -X ours 同步上游时永远不会产生真冲突。
 #    - 第三方插件一律「探测分支 + 失败重试 + 架构兼容过滤」后落位到 package/。
-#    - MTK 闭源无线驱动按需自动补 Build/Prepare；若最终未进入配置则自动回退开源 mt76/wpad。
+#    - Go 类插件自动钉到兼容版本；单包编译失败自动剔除重试。
 #    - 硬失败点只有：argon 主题缺失 / kmod-tun 缺失 / 固件产物缺失。
 #
 #  ⚠️ 一次性前置设置（必须做，否则同步无法回推、Release 无法创建）：
 #     Settings -> Actions -> General -> Workflow permissions
 #       选择 "Read and write permissions"，并勾选 "Allow GitHub Actions to create and approve pull requests"
-#
-#  ⚠️ GitHub 只会在**默认分支**上触发 schedule。本仓库默认分支为 openwrt-24.10，
-#     所以本文件必须存在于 openwrt-24.10；custom-cr6608 为镜像分支（可手动 Run workflow）。
 # ============================================================================
 
 on:
-  schedule:
-    # UTC 13:00 == 北京时间 21:00
-    - cron: "0 13 * * *"
   workflow_dispatch:
     inputs:
       sync_upstream:
@@ -43,15 +42,6 @@ on:
         required: false
         type: boolean
         default: true
-      mtk_wifi:
-        description: 'MTK 闭源无线（on=用 MTK 驱动；off=用开源 mt76/wpad；auto=先试 MTK，失败自动回退）'
-        required: false
-        type: choice
-        options:
-          - auto
-          - 'on'
-          - 'off'
-        default: auto
       easytier_variant:
         description: 'EasyTier 版本（noweb=预编译二进制，快；full=源码编译，慢）'
         required: false
@@ -60,15 +50,6 @@ on:
           - noweb
           - full
         default: noweb
-  push:
-    branches:
-      - openwrt-24.10
-    # 只有 CI 自己的文件变化才触发，README 自动提交不会引起循环
-    paths:
-      - '.config'
-      - 'custom/**'
-      - 'scripts/**'
-      - '.github/workflows/ImmortalWrt-CR6608-Daily.yml'
 
 permissions:
   contents: write
@@ -106,7 +87,7 @@ jobs:
   # 1) 同步上游主线 -> 本仓库默认分支（并尽力把结果快进到定制分支）
   # -------------------------------------------------------------------------
   Sync-Upstream:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'push' || inputs.sync_upstream }}
+    if: ${{ inputs.sync_upstream }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -291,7 +272,6 @@ jobs:
     - name: Apply Customization(应用全部定制)
       env:
         EASYTIER_VARIANT: ${{ inputs.easytier_variant || 'noweb' }}
-        MTK_WIFI: ${{ inputs.mtk_wifi || 'auto' }}
       run: |
         set -Eeuo pipefail
         cd "$OPENWRT_PATH"
@@ -329,17 +309,20 @@ jobs:
           echo "请求的包全部保留"
         fi
 
-        # ---- MTK 闭源无线落位校验；未进入配置则自动回退开源 mt76/wpad ----
-        MTK_STATE="off"
+        # ---- 无线栈校验：必须是开源 mt76，且不能有闭源 mt_wifi ----
         if grep -q '^CONFIG_PACKAGE_kmod-mt7915=y' .config; then
-          MTK_STATE="on"
-          echo "OK   MTK 闭源无线已进入最终配置"
-        elif [ "${MTK_WIFI:-auto}" != "off" ]; then
-          echo "::warning::MTK 闭源无线未进入最终配置（依赖不满足/上游结构变化），自动回退开源 mt76/wpad"
-          ./scripts/custom/fallback-openwrt-wifi.sh
-          MTK_STATE="fallback"
+          echo "::error::CONFIG_PACKAGE_kmod-mt7915（闭源 mt_wifi）不应被选中，会导致内核 probe 挂死、无法启动"
+          exit 1
         fi
-        echo "mtk_state=$MTK_STATE" >> "$GITHUB_OUTPUT"
+        for sym in CONFIG_PACKAGE_kmod-mt7915e CONFIG_PACKAGE_wpad-openssl CONFIG_PACKAGE_kmod-mac80211; do
+          if grep -q "^${sym}=y" .config; then
+            echo "OK   开源无线: ${sym}"
+          else
+            echo "::warning::${sym} 未选中（可能被 defconfig 丢弃，请检查依赖）"
+          fi
+        done
+        [ ! -d package/mtk ] && echo "OK   package/mtk（闭源驱动）已移除" || echo "::error::package/mtk 仍存在"
+        echo "mtk_state=mt76" >> "$GITHUB_OUTPUT"
 
         echo "---- libustream-ssl 变体数量（必须为 1）----"
         cnt="$(grep -cE '^CONFIG_PACKAGE_libustream-(openssl|mbedtls|wolfssl)=y' .config || true)"
@@ -415,8 +398,6 @@ jobs:
 
     - name: Compile Firmware(开始编译固件)
       id: compile
-      env:
-        MTK_STATE: ${{ steps.finalconfig.outputs.mtk_state }}
       run: |
         set -Eeuo pipefail
         cd "$OPENWRT_PATH"
@@ -424,7 +405,6 @@ jobs:
         LOG=/tmp/make.log
         NOT_BUILT="$OPENWRT_PATH/${ARTIFACT_PREFIX}.not-built.txt"
         : > "$NOT_BUILT"
-        final_state="$MTK_STATE"
 
         run_make() {
           local rc=0
@@ -446,18 +426,10 @@ jobs:
         }
 
         ok=0
-        # 最多 4 轮：先把无线栈回退处理好，再对「单包编译失败」（如 Go 版本过新、依赖缺失）自愈
+        # 最多 4 轮：对「单包编译失败」（如 Go 版本过新、依赖缺失）自愈
         for round in 1 2 3 4; do
           echo "=============== 编译第 $round 轮 ==============="
           if run_make; then ok=1; break; fi
-
-          if [ "$round" -eq 1 ] && [ "$final_state" = "on" ]; then
-            echo "::warning::启用 MTK 闭源无线时编译失败，自动回退开源 mt76/wpad 后重编"
-            tail -n 40 "$LOG" || true
-            ./scripts/custom/fallback-openwrt-wifi.sh
-            final_state="fallback"
-            continue
-          fi
 
           mapfile -t fail_pkgs < <(find_failed_pkgs)
           if [ "${#fail_pkgs[@]}" -eq 0 ]; then
@@ -487,7 +459,7 @@ jobs:
           tail -n 100 "$LOG" || true
           exit 1
         fi
-        echo "mtk_state=$final_state" >> "$GITHUB_OUTPUT"
+        echo "mtk_state=mt76" >> "$GITHUB_OUTPUT"
         if [ -s "$NOT_BUILT" ]; then
           echo "::warning::本次为产出固件剔除了以下无法编译的包（详见发布说明）：$(tr '\n' ' ' < "$NOT_BUILT")"
         else
@@ -552,7 +524,7 @@ jobs:
   # -------------------------------------------------------------------------
   Release:
     needs: Build
-    if: ${{ always() && needs.Build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || inputs.upload_release) }}
+    if: ${{ always() && needs.Build.result == 'success' && inputs.upload_release }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

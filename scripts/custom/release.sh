@@ -33,7 +33,7 @@ VERSION_KERNEL="${VERSION_KERNEL:-unknown}"
 SOURCE_REPO="${SOURCE_REPO:-https://github.com/wdss133/immortalwrt.git}"
 SOURCE_BRANCH="${SOURCE_BRANCH:-openwrt-24.10}"
 DEVICE_NAME="${DEVICE_NAME:-${DEVICE:-xiaomi_mi-router-cr6608}}"
-MTK_WIFI="${MTK_WIFI:-on}"
+MTK_WIFI="${MTK_WIFI:-mt76}"
 
 log() { printf '[release] %s\n' "$*"; }
 die() { printf '[release][error] %s\n' "$*" >&2; exit 1; }
@@ -61,10 +61,9 @@ SOURCE_COMMIT="（未知）"
 [ -n "$COMMIT_TXT" ] && SOURCE_COMMIT="$(head -n1 "$COMMIT_TXT" | tr -d '\r')"
 
 case "$MTK_WIFI" in
-  on)       WIFI_DESC="MTK 闭源 mt_wifi 驱动 + luci-app-mtk（MT7621 原厂方案）" ;;
-  fallback) WIFI_DESC="开源 mt76/wpad（MTK 闭源驱动未进入最终配置，已自动回退）" ;;
-  off)      WIFI_DESC="开源 mt76/wpad（按配置选择）" ;;
-  *)        WIFI_DESC="${MTK_WIFI}" ;;
+  mt76)     WIFI_DESC="开源 mt76 + wpad（CR660x DTS 兼容，稳定可启动）" ;;
+  fallback) WIFI_DESC="开源 mt76/wpad" ;;
+  *)        WIFI_DESC="开源 mt76/wpad（默认）" ;;
 esac
 
 BODY="$WORK/body.md"

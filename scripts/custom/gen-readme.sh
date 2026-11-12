@@ -28,8 +28,8 @@ SOURCE_BRANCH="${SOURCE_BRANCH:-openwrt-24.10}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-https://github.com/Heleguo/immortalwrt}"
 CUSTOM_BRANCH="${CUSTOM_BRANCH:-custom-cr6608}"
 DEVICE="${DEVICE:-xiaomi_mi-router-cr6608}"
-WORKFLOW_FILE="${WORKFLOW_FILE:-.github/workflows/ImmortalWrt-CR6608-Daily.yml}"
-MTK_STATE="${MTK_STATE:-auto}"
+WORKFLOW_FILE="${WORKFLOW_FILE:-.github/workflows/ImmortalWrt-CR6608-Manual.yml}"
+MTK_STATE="${MTK_STATE:-mt76}"
 SOURCE_URL="${SOURCE_REPO%.git}"
 UPSTREAM_URL="${UPSTREAM_REPO%.git}"
 WF_BASENAME="$(basename "$WORKFLOW_FILE")"
@@ -80,8 +80,9 @@ OUT="$(mktemp)"
 # 小米 CR6608 固件自动编译
 
 > 本仓库是 [Heleguo/immortalwrt](${UPSTREAM_URL})（分支 \`${SOURCE_BRANCH}\`）的 **自动编译定制分支**：
-> 每日自动同步上游主线，按下面的定制编译 **小米 CR6608（MT7621 / ramips-mt7621）** 固件并发布。
-> 该上游 fork 相对 ImmortalWrt 官方的关键增强是 **MTK 闭源无线驱动 + MTK PPE 硬件加速补丁**，
+> 在 Actions 页**手动 Run workflow** 时同步上游主线，按下面的定制编译 **小米 CR6608（MT7621 / ramips-mt7621）** 固件并发布。
+> 该上游 fork 相对 ImmortalWrt 官方的关键增强是 **ramips 的 MTK PPE 硬件加速补丁**。
+> **仅手动编译**（已移除每日定时与 push 自动触发，避免触发 GitHub 限流）。
 > 因此源码必须取自本仓库 / 该 fork，换成 ImmortalWrt 官方源会丢掉 \`package/mtk\` 与 ramips 硬加速补丁。
 > 全部定制均以 **新增文件 + 幂等脚本** 实现，不改动上游既有文件，上游同步不产生冲突。
 
@@ -93,11 +94,9 @@ OUT="$(mktemp)"
 $(devices_block)
 
 ### 2) 无线与硬件加速
-- **MTK 闭源无线驱动**（\`package/mtk/mt7915\`，MTK SDK 的 \`mt_wifi\`）+ 配套管理界面 \`luci-app-mtk\`
-  - 脚本会自动为缺失的 \`Build/Prepare\` 打补丁，并移除与之冲突的开源无线栈
-    （\`wpad-*\` / \`kmod-mac80211\` / \`wifi-scripts\`）
-  - 若最终未进入配置，会自动回退到开源 **mt76/wpad**，保证一定产出可用固件
-  - 由 \`MTK_WIFI\` 控制：\`auto\`（默认，先试闭源）/ \`on\` / \`off\`
+- **开源 mt76 无线**（\`kmod-mt7915-firmware\`，含 \`kmod-mt7915e\` 驱动）+ \`wpad-openssl\` + \`kmod-mac80211\`
+  - CR660x 的 DTS 里 PCI 无线节点是 \`mediatek,mt76\`，只能用开源 mt76；
+    MTK 闭源 \`mt_wifi\`（\`package/mtk/mt7915\`）对该节点 probe 会挂死内核 → **无法启动，已彻底移除**。
 - **硬件加速**：使用内核自带 **MTK PPE**（\`CONFIG_NET_MEDIATEK_SOC\`，MT7621 的 \`mtk_eth_soc\`）
   + \`kmod-nft-offload\` 流卸载
 
@@ -136,9 +135,8 @@ $(plugin_block)
   其余旧 Release 自动清理，改包只改 \`custom/packages.seed\`。
 
 ### 8) 自动化
-- **每日北京时间 21:00**（UTC 13:00）自动执行：同步上游 → 应用定制 → 编译 → 发布 → 重写本 README；
-- 也支持 \`push\` 到 \`.config\` / \`custom/\` / \`scripts/\` 时自动编译；
-- 也可在 Actions 页手动 \`Run workflow\`，可选是否先同步上游、是否发布 Release、MTK/开源无线、EasyTier 变体。
+- **仅手动编译**：在 Actions 页 \`Run workflow\` 时执行「同步上游 → 应用定制 → 编译 → 发布 → 重写本 README」；
+- 已移除每日定时与 push 自动触发，避免触发 GitHub 限流。
 
 ## 🚀 刷机
 从 \`${PREFIX}-latest\` 下载 \`...squashfs-sysupgrade.bin\`：
@@ -153,8 +151,8 @@ $(plugin_block)
 | 文件 | 作用 |
 |---|---|
 | \`.github/workflows/${WF_BASENAME}\` | 同步 + 编译 + 发布 + 文档 流水线 |
-| \`scripts/custom/customize.sh\` | 应用全部定制（基础默认值 / 主题 / MTK 无线 / 机型 / 插件 / 插件版本表） |
-| \`scripts/custom/fallback-openwrt-wifi.sh\` | MTK 无线未进入配置时回退开源 mt76/wpad |
+| \`scripts/custom/customize.sh\` | 应用全部定制（基础默认值 / 主题 / 开源无线 / 机型 / 插件 / 插件版本表） |
+| \`scripts/custom/fallback-openwrt-wifi.sh\` | 开源无线栈工具（可选，默认不调用） |
 | \`scripts/custom/release.sh\` | 生成发布说明 + \`latest\`/时间戳 发布 + 清理旧 Release |
 | \`scripts/custom/gen-readme.sh\` | 生成本 README |
 | \`.config\` | 目标与基础组件配置种子 |
